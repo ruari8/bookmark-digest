@@ -72,9 +72,19 @@ class T3ThreadTests(unittest.TestCase):
             self.engine.run("PROMPT")
         self.assertEqual([call[0] for call in calls], [["project", "add"]])
 
-    def test_log_lines_before_the_json_are_ignored(self):
-        reply, _ = self.run_with(done({"threadId": "t1", "status": "completed", "reply": "# Hi", "error": None}, prefix="warn: slow start\n"))
-        self.assertEqual(reply, "# Hi")
+    def test_result_is_found_among_log_lines_and_when_pretty_printed(self):
+        result = {"threadId": "t1", "status": "completed", "reply": "# Hi", "error": None}
+        noisy = subprocess.CompletedProcess([], 0, stdout=f'warn: slow start\n{json.dumps(result)}\n{{"level": "info"}}\n', stderr="")
+        pretty = subprocess.CompletedProcess([], 0, stdout=json.dumps(result, indent=2), stderr="")
+        for output in (noisy, pretty):
+            reply, _ = self.run_with(output)
+            self.assertEqual(reply, "# Hi")
+
+    def test_other_registration_errors_are_not_mistaken_for_already_registered(self):
+        clash = subprocess.CompletedProcess([], 1, stdout="", stderr="TitleError: a project with that title already exists")
+        patcher, _ = t3(done({"status": "completed", "reply": "# Hi"}), clash)
+        with patcher, self.assertRaisesRegex(RuntimeError, "project add failed"):
+            self.engine.run("PROMPT")
 
     def test_failed_run_raises_with_the_error(self):
         with self.assertRaisesRegex(RuntimeError, "model_not_found"):

@@ -75,15 +75,19 @@ runtime mode, set in the T3 app (Settings, pick the project) or under
 | Provider | Runtime mode | Why |
 |---|---|---|
 | `antigravity` | `full-access` | Any stricter mode stops for approval, even on a web search |
-| `claudeAgent` | `auto` | Web search and tools run unattended; Claude Code's auto-mode checks block risky actions |
+| `claudeAgent` | `auto` | Web search and tools run without asking. Its checks on risky actions are best-effort, not a sandbox |
+
+A new folder (first run on a machine, or a changed `workspace_root`) is a new T3
+project and starts in T3's default, `full-access`, until you set its mode.
 
 A thread that stops for approval counts as a failed writer: the next one is
 tried, and the stopped thread stays waiting in T3 until you dismiss it.
 
 **There is no sandbox on this path.** The agent runs as the user that runs T3
-and reads untrusted tweets and web pages. With `full-access` it can run any
-command that user can, so a page that tricks it could read this repo's X cookies
-and Resend key or change the machine. The separate folder only sets where the
+and reads untrusted tweets and web pages. It can run any command that user can,
+so a page that tricks it could read this repo's X cookies and Resend key. If
+that user has passwordless sudo, as `deploy` does on the VPS, that is root on
+the machine. The separate folder only sets where the
 agent starts. The prompt tells the writer not to run commands or touch files,
 which is a request, not a control. `codex exec --sandbox read-only` was stricter.
 To contain it properly, run T3 for the writer as a separate Unix user with no

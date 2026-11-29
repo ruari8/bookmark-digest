@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-ALREADY_REGISTERED = "already exists"
+# The error `t3 project add` gives for a folder that is already a project.
+ALREADY_REGISTERED = "ProjectAlreadyExistsError"
 # Each provider gets its own folder under this root, so each is its own T3
 # project and can have its own runtime mode.
 DEFAULT_WORKSPACE_ROOT = "~/.local/share/bookmark-digest/t3"
@@ -105,14 +106,15 @@ def _output(result: subprocess.CompletedProcess) -> str:
 
 
 def _result_json(stdout: str | None) -> dict | None:
-    """The JSON object `--json` prints, even if log lines come before it."""
-    for line in reversed((stdout or "").strip().splitlines()):
-        if line.lstrip().startswith("{"):
-            try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                return None
-            return data if isinstance(data, dict) else None
+    """The result object `--json` prints, even if log lines surround it."""
+    text = (stdout or "").strip()
+    for candidate in [text, *reversed(text.splitlines())]:
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict) and ("status" in data or "threadId" in data):
+            return data
     return None
 
 
