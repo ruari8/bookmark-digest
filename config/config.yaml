@@ -1,19 +1,16 @@
 # Bookmark Notes configuration
 
-# Writer. `engine` picks which subscription pays for the weekly issue:
-#   t3     T3 Code on this machine, driving the official Claude Code / Codex /
-#          Antigravity harness with its own sign-in. Switch subscription by
-#          changing t3.provider and t3.model. Settings -> Providers in the T3
-#          app lists them.
-#   codex  `codex exec` with this machine's `codex login` (ChatGPT plan).
-#          `codex debug models` lists the models the account can use.
+# Writer: one T3 Code thread per issue, on this machine. T3 drives the official
+# Claude Code / Codex / Antigravity harness with its own sign-in, so switching
+# subscription means changing t3.provider and t3.model. Settings -> Providers
+# in the T3 app lists them.
 ai:
-  engine: "t3"
-  # With t3 this only changes the prompt; the agent's web tools are always there.
-  web_search: true             # live web search for deep dives on bookmarked items
-  # Per writer. A writer that times out is not stopped in T3, so the next one
-  # can start while it is still working, and a run can take this long per writer.
-  timeout_seconds: 1800
+  # This only changes the prompt; the agent's web tools are always there.
+  web_search: true
+  # Per turn, and the writer takes two (research, then write). A writer that
+  # times out is not stopped in T3, so the next one can start while it is still
+  # working.
+  timeout_seconds: 2700
   t3:
     provider: "antigravity"    # antigravity | claudeAgent | codex
     model: "gemini-4-neon"     # e.g. claude-opus-5-5 (claudeAgent), gpt-6.2-sol (codex)
@@ -31,12 +28,12 @@ ai:
     # T3 project so it can have its own runtime mode (README, "The writer").
     workspace_root: "~/.local/share/bookmark-digest/t3"
     binary: "t3"               # bare name: PATH, then ~/.t3/bin/t3 (Mac), ~/.local/bin/t3 (Linux)
-  codex:
-    model: "gpt-6.1-sol"
-    reasoning_effort: "medium" # low | medium | high
-    sandbox: "read-only"
-    # Ignore ~/.codex/config.toml (auth still works) so personal config can't break the weekly run.
-    ignore_user_config: true
+
+# One-click rating links in the notification email. They are added when the
+# secret is set, and `run.py --mode ratings` serves them on this port.
+feedback:
+  secret_env: "FEEDBACK_SECRET"
+  port: 8023
 
 # Static site
 blog:

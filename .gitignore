@@ -5,6 +5,7 @@ config/cookies.json
 data/blog.sqlite3
 data/blog.sqlite3-*
 data/*.log
+data/research/
 
 # Python
 __pycache__/

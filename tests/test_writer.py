@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from src.blog import BlogWriter, BookmarkContext, TweetContext
 
@@ -6,16 +7,17 @@ from src.blog import BlogWriter, BookmarkContext, TweetContext
 class FakeEngine:
     search = True
 
-    def __init__(self, label: str, result):
+    def __init__(self, label: str, issue, notes: str = "research notes"):
         self.label = label
-        self.result = result
-        self.calls = 0
+        self.issue = issue
+        self.notes = notes
+        self.calls = []
 
-    def run(self, prompt: str) -> str:
-        self.calls += 1
-        if isinstance(self.result, Exception):
-            raise self.result
-        return self.result
+    def run(self, prompts, media=()):
+        self.calls.append((list(prompts), list(media)))
+        if isinstance(self.issue, Exception):
+            raise self.issue
+        return [self.notes, self.issue]
 
 
 def bookmarks() -> list[BookmarkContext]:
@@ -23,20 +25,33 @@ def bookmarks() -> list[BookmarkContext]:
     return [BookmarkContext(bookmark=tweet)]
 
 
-class BlogWriterFallbackTests(unittest.TestCase):
+class BlogWriterTests(unittest.TestCase):
+    def test_researches_then_writes_in_two_turns_with_the_media(self):
+        engine = FakeEngine("neon", "# Title\n\nBody", notes="what I learned")
+        writer = BlogWriter([engine])
+        post = writer.write_post("THE BRIEF", bookmarks(), media=[Path("/site/media/a.jpg")])
+        [(prompts, media)] = engine.calls
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("research only", prompts[0])
+        self.assertIn("THE BRIEF", prompts[0])
+        self.assertIn("Now write this week's issue", prompts[1])
+        self.assertNotIn("THE BRIEF", prompts[1])
+        self.assertEqual(media, [Path("/site/media/a.jpg")])
+        self.assertEqual((post.title, writer.research_notes), ("Title", "what I learned"))
+
     def test_first_engine_writes_and_the_fallback_is_not_called(self):
         neon = FakeEngine("neon", "# Title\n\nBody")
         opus = FakeEngine("opus", "# Other\n\nBody")
         writer = BlogWriter([neon, opus])
         self.assertEqual(writer.write_post("brief", bookmarks()).title, "Title")
-        self.assertEqual((writer.written_by, opus.calls), ("neon", 0))
+        self.assertEqual((writer.written_by, opus.calls), ("neon", []))
 
     def test_failed_engine_falls_back_to_the_next(self):
         neon = FakeEngine("neon", RuntimeError("quota exhausted"))
-        opus = FakeEngine("opus", "# From Opus\n\nBody")
+        opus = FakeEngine("opus", "# From Opus\n\nBody", notes="opus notes")
         writer = BlogWriter([neon, opus])
         self.assertEqual(writer.write_post("brief", bookmarks()).title, "From Opus")
-        self.assertEqual(writer.written_by, "opus")
+        self.assertEqual((writer.written_by, writer.research_notes), ("opus", "opus notes"))
 
     def test_reply_that_is_not_an_issue_falls_back(self):
         neon = FakeEngine("neon", "You have reached your weekly limit.")

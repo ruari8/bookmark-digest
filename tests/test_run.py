@@ -7,8 +7,25 @@ import click
 from click.testing import CliRunner
 
 import run
-from src.blog import BookmarkContext, TweetContext
+from src.blog import BookmarkContext, MediaItem, TweetContext
 from src.emailer import EmailConfig
+
+
+class FakeResponse:
+    """A urlopen result for media downloads."""
+
+    def __init__(self, body: bytes):
+        self.body, self.headers = body, {"Content-Length": str(len(body))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, size: int = -1):
+        body, self.body = self.body, b""
+        return body
 
 
 def enabled_email():
@@ -44,15 +61,7 @@ class RunCliTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         send_mock.assert_called_once()
 
-    def test_codex_engine_reads_its_own_section(self):
-        [engine] = run.engines_from_config({"ai": {
-            "engine": "codex", "web_search": False,
-            "codex": {"model": "gpt-6.1-sol", "reasoning_effort": "high"},
-        }})
-        self.assertIsInstance(engine, run.CodexCLI)
-        self.assertEqual((engine.model, engine.reasoning_effort, engine.search), ("gpt-6.1-sol", "high", False))
-
-    def test_t3_is_the_default_engine(self):
+    def test_engine_is_built_from_the_t3_section(self):
         [engine] = run.engines_from_config({"ai": {"t3": {
             "provider": "antigravity", "model": "gemini-4-neon", "options": {"thought_level": "high"},
         }}})
@@ -89,11 +98,66 @@ class RunCliTests(unittest.TestCase):
             "provider and a model": {"ai": {"t3": {"provider": "a", "model": "b", "fallbacks": [{"provider": "c"}]}}},
             "fallbacks.*must be a list": {"ai": {"t3": {"provider": "a", "model": "b", "fallbacks": {"provider": "c", "model": "d"}}}},
             "ai.t3 .*must be a mapping": {"ai": {"t3": "antigravity"}},
-            "Unknown ai.engine": {"ai": {"engine": "gemini", "gemini": {"model": "x"}}},
         }
         for message, config in bad.items():
             with self.subTest(message), self.assertRaisesRegex(click.ClickException, message):
                 run.engines_from_config(config)
+
+    def pipeline(self, tmp: str, engines: list, env: dict):
+        """Run the CLI with one fetched bookmark, fake engines and no network."""
+        photo = MediaItem(type="photo", url="https://pbs.twimg.com/chart.png")
+        tweet = TweetContext(id="1", text="A chart", author_username="a", author_name="A", created_at="", tweet_url="https://x.com/a/status/1", media=[photo])
+        config = {"blog": {"state_path": f"{tmp}/data/blog.sqlite3", "content_dir": f"{tmp}/posts", "site_dir": f"{tmp}/site", "base_url": "https://b.dev"}}
+        with patch.object(run, "load_config", return_value=config), \
+             patch.object(run, "load_email_config", return_value=enabled_email()), \
+             patch.object(run, "load_dotenv"), \
+             patch.dict("os.environ", env), \
+             patch.object(run, "engines_from_config", return_value=engines), \
+             patch.object(run.BirdContextFetcher, "fetch_bookmarks", return_value=[BookmarkContext(bookmark=tweet)]), \
+             patch.object(run.BirdContextFetcher, "attach_linked_tweets", return_value=0), \
+             patch("src.site.urlopen", side_effect=lambda *a, **k: FakeResponse(b"png")), \
+             patch("src.blog.send_email") as send, \
+             patch.object(run, "send_failure_alert") as alert:
+            result = CliRunner().invoke(run.main, [])
+        return result, send, alert
+
+    def test_pipeline_gives_the_writer_media_and_memory_then_publishes_and_emails_rating_links(self):
+        class Writer:
+            label, search = "neon via T3", True
+
+            def run(self, prompts, media=()):
+                self.prompts, self.media = list(prompts), list(media)
+                name = self.media[0].name
+                return ["notes on the chart", f"# The chart\n\nStandfirst.\n\nBody.\n\n![The chart](media/{name})\n"]
+
+        writer = Writer()
+        with tempfile.TemporaryDirectory() as tmp:
+            result, send, alert = self.pipeline(tmp, [writer], {"FEEDBACK_SECRET": "s3cret"})
+            self.assertEqual(result.exit_code, 0, result.output)
+            [post_path] = (Path(tmp) / "posts").glob("*.md")
+            page = (Path(tmp) / "site" / "posts" / post_path.stem / "index.html").read_text()
+            notes = (Path(tmp) / "data" / "research" / f"{post_path.stem}.md").read_text()
+
+        self.assertEqual(len(writer.media), 1)
+        self.assertIn(f"- photo: media/{writer.media[0].name}", writer.prompts[0])
+        self.assertIn(f'<figure><img alt="The chart" loading="lazy" src="/media/{writer.media[0].name}" />', page)
+        self.assertEqual(notes, "notes on the chart\n")
+        alert.assert_not_called()
+        body = send.call_args.args[3]
+        self.assertIn("https://b.dev/rate?b=1&amp;r=3&amp;s=", body)
+        self.assertIn("Written by neon via T3", body)
+
+    def test_without_a_feedback_secret_the_email_has_no_rating_links(self):
+        class Writer:
+            label, search = "neon", True
+
+            def run(self, prompts, media=()):
+                return ["notes", "# T\n\nStandfirst.\n\nBody.\n"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result, send, _ = self.pipeline(tmp, [Writer()], {"FEEDBACK_SECRET": ""})
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertNotIn("/rate", send.call_args.args[3])
 
     def test_when_every_writer_fails_the_run_alerts_with_each_error(self):
         class Failing:
@@ -102,19 +166,11 @@ class RunCliTests(unittest.TestCase):
             def __init__(self, label):
                 self.label = label
 
-            def run(self, prompt):
+            def run(self, prompts, media=()):
                 raise RuntimeError(f"{self.label} is out of usage")
 
-        tweet = TweetContext(id="1", text="t", author_username="a", author_name="A", created_at="", tweet_url="https://x.com/a/status/1")
         with tempfile.TemporaryDirectory() as tmp:
-            config = {"blog": {"state_path": f"{tmp}/blog.sqlite3", "content_dir": f"{tmp}/posts", "site_dir": f"{tmp}/site"}}
-            with patch.object(run, "load_config", return_value=config), \
-                 patch.object(run, "load_email_config", return_value=enabled_email()), \
-                 patch.object(run, "engines_from_config", return_value=[Failing("neon"), Failing("opus")]), \
-                 patch.object(run.BirdContextFetcher, "fetch_bookmarks", return_value=[BookmarkContext(bookmark=tweet)]), \
-                 patch.object(run.BirdContextFetcher, "attach_linked_tweets", return_value=0), \
-                 patch.object(run, "send_failure_alert") as alert:
-                result = CliRunner().invoke(run.main, [])
+            result, _, alert = self.pipeline(tmp, [Failing("neon"), Failing("opus")], {})
             self.assertEqual(list((Path(tmp) / "posts").glob("*.md")), [])
 
         self.assertEqual(result.exit_code, 1)
@@ -122,6 +178,13 @@ class RunCliTests(unittest.TestCase):
         message = str(alert.call_args.args[1])
         self.assertIn("neon is out of usage", message)
         self.assertIn("opus is out of usage", message)
+
+    def test_ratings_mode_needs_the_secret(self):
+        with patch.object(run, "load_config", return_value={}), patch.object(run, "load_dotenv"), \
+             patch.dict("os.environ", {"FEEDBACK_SECRET": ""}):
+            result = CliRunner().invoke(run.main, ["--mode", "ratings"])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("FEEDBACK_SECRET", result.output)
 
 
 if __name__ == "__main__":

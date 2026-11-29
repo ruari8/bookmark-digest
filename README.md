@@ -3,15 +3,17 @@
 Turns my X bookmarks into a small weekly paper at `bookmark.ruari.dev`.
 
 Every Sunday it fetches the week's new bookmarks with Bird, has an agent research
-and write an issue (with live web search for deep dives), renders a static site
-with RSS, and emails me a link. If the run fails, it emails me the error instead.
+them and write an issue, renders a static site with RSS, and emails me a link
+with one-click rating links. If the run fails, it emails me the error instead.
 
 ```text
 X bookmarks -> Bird (bookmarks, author threads, linked posts)
-            -> SQLite checkpoint + my ratings/notes
-            -> writer engine: T3 Code thread (Claude / Codex / Antigravity) or Codex CLI
-            -> Markdown issue -> static HTML + RSS + cached media
-            -> Resend email (new issue, or failure alert)
+            -> images and videos downloaded for the writer
+            -> brief: bookmarks + my ratings/notes + past issues
+            -> T3 Code thread, turn 1: research every bookmark and theme
+                              turn 2: write the issue, media placed inline
+            -> Markdown issue -> static HTML + RSS
+            -> Resend email (new issue + rating links, or failure alert)
 ```
 
 ## Requirements
@@ -19,9 +21,9 @@ X bookmarks -> Bird (bookmarks, author threads, linked posts)
 - Python 3.11+
 - Node/npm for `npx @steipete/bird`
 - X cookies in `config/cookies.json` (`auth_token`, `ct0`)
-- For the default `t3` engine: T3 Code installed and running on this machine, signed in to the
-  provider named in `ai.t3.provider`. For the `codex` engine: `codex login` with access to `ai.codex.model`
-- `RESEND_API_KEY` in `.env`
+- T3 Code installed and running on this machine, signed in to the providers named under `ai.t3`
+- `ffmpeg` and `yt-dlp` on PATH, so the writer can study videos
+- `RESEND_API_KEY` in `.env`, and `FEEDBACK_SECRET` for the rating links
 
 ## Setup
 
@@ -29,7 +31,7 @@ X bookmarks -> Bird (bookmarks, author threads, linked posts)
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp config/cookies.example.json config/cookies.json   # add auth_token and ct0
-cp .env.example .env                                 # add RESEND_API_KEY
+cp .env.example .env                                 # add RESEND_API_KEY and FEEDBACK_SECRET
 ```
 
 `config/cookies.json` and `.env` are gitignored.
@@ -41,6 +43,7 @@ cp .env.example .env                                 # add RESEND_API_KEY
 .venv/bin/python run.py --dry-run           # list what would go into the next issue
 .venv/bin/python run.py --mode rebuild-site # re-render every issue from content/posts
 .venv/bin/python run.py --mode serve        # local preview with private rating controls
+.venv/bin/python run.py --mode ratings      # serve the email's rating links (see Private feedback)
 .venv/bin/python run.py --mode test-email
 ```
 
@@ -52,20 +55,41 @@ Cron (Sunday 09:00):
 
 ## The writer
 
-`ai.engine` in `config/config.yaml` picks which subscription writes the issue.
-
-**`t3` (default).** Starts one T3 Code thread with `t3 thread start ... --wait --json`.
+One T3 Code thread per issue, started with `t3 thread start ... --wait --json`.
 T3 drives the official harness (Claude Code, Codex or Antigravity) with this
 machine's own sign-in, so changing subscription means changing `ai.t3.provider`
 and `ai.t3.model`. Each issue appears as a "Bookmark Notes issue <date>" thread
-in T3 Code, so you can open it and see what the writer searched and read.
+in T3 Code, so you can open it and see what the writer searched, read and watched.
+
+The thread takes two turns (`src/blog.py`, `build_research_prompt` and
+`build_writing_prompt`):
+
+1. **Research.** The writer opens what every bookmark links to, looks at the
+   images, watches the videos that matter, researches an area when several
+   bookmarks share it, and checks the past issues for follow-ups. Its notes are
+   saved to `data/research/<issue>.md`.
+2. **Write.** It writes the issue from those notes, leads with the strongest
+   theme, links back to past issues it continues, and places images and videos
+   next to the text that discusses them.
+
+What the writer is given:
+
+- **The brief**: each bookmark with its text, links, quoted and linked posts and
+  author replies; my ratings and notes; and the last 12 issues (title, summary,
+  section headings, link).
+- **A `media/` folder** in its working directory with the bookmarks' images and
+  videos (`StaticSiteBuilder.stage_media`). These are the site's own cached
+  copies, so anything it embeds with `![caption](media/<file>)` is already
+  published. A video becomes a player, and media on its own line gets a caption.
+  Files over `blog.max_cached_media_mb` are left as links.
+- **Web search and a shell.** How it studies a video is up to it.
 
 `ai.t3.fallbacks` lists further provider/model pairs, tried in order when the
 writer before them fails or returns something that is not an issue (out of
 usage, sign-in expired, model retired). The checked-in config writes with Gemini
 4 Neon and falls back to Claude Opus 5.5. If every writer fails, the run fails
-and the alert email lists each error. The log line `Written by ...` says which
-one wrote the issue.
+and the alert email lists each error. The log line `Written by ...` and the
+email say which one wrote the issue.
 
 Each provider runs in its own folder, `<ai.t3.workspace_root>/<provider>`, which
 the pipeline registers as its own T3 project. That lets each have its own
@@ -88,29 +112,34 @@ and reads untrusted tweets and web pages. It can run any command that user can,
 so a page that tricks it could read this repo's X cookies and Resend key. If
 that user has passwordless sudo, as `deploy` does on the VPS, that is root on
 the machine. The separate folder only sets where the
-agent starts. The prompt tells the writer not to run commands or touch files,
-which is a request, not a control. `codex exec --sandbox read-only` was stricter.
+agent starts. The prompt tells the writer to stay inside its folder, which is a
+request, not a control.
 To contain it properly, run T3 for the writer as a separate Unix user with no
 access to anything else.
 
 A writer that times out is not stopped in T3: the pipeline moves on to the next
 writer while that thread may still be running and using its subscription.
 
-**`codex`.** Runs `codex exec` with `-c web_search="live"` and a read-only sandbox,
-using `codex login`. (`codex --search` only affects the interactive TUI; `codex
-exec` defaults to cached search.) When a model is retired the run fails with
-`model_not_found`; `codex debug models` lists what the account can use.
-
 ## Private feedback
 
-`--mode serve` shows rating buttons and note fields on each bookmark. Ratings
-and notes are stored in `data/blog.sqlite3` and fed into the next issue's prompt
-so it leans toward what I found interesting. They are never written into the
-static HTML; the local page loads them from `/api/feedback`.
+Ratings and notes are stored in `data/blog.sqlite3` and fed into the next
+issue's prompt so it leans toward what I found interesting. They are never
+written into the static HTML.
+
+**From the email.** Each bookmark in the notification email has four links: Low,
+Useful, Strong, Top. Opening one saves that rating and offers a note field. The
+links are signed with `FEEDBACK_SECRET`, and each can only set the one rating on
+the one bookmark it was made for. `run.py --mode ratings` serves them on
+`127.0.0.1:<feedback.port>`; nginx proxies `/rate` on the site to it. Without
+the secret, the email has no rating links.
+
+**Locally.** `--mode serve` shows rating buttons and note fields on each
+bookmark, plus a notes box for the whole issue. The page loads them from
+`/api/feedback`, which only that local server has.
 
 ## Generated files
 
-`site/`, `content/posts/*.md` and `data/` are runtime state on the server and
+`site/`, `content/posts/*.md` and `data/` (state, research notes, logs) are runtime state on the server and
 are gitignored.
 
 ## Tests
