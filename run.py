@@ -26,7 +26,8 @@ from src.blog import (
     BirdContextFetcher,
     BlogPost,
     BlogState,
-    CodexBlogWriter,
+    BlogWriter,
+    WriterEngine,
     context_to_brief,
     resolve_blog_paths,
     send_blog_notification,
@@ -35,6 +36,7 @@ from src.blog import (
 from src.codex import CodexCLI
 from src.emailer import EmailConfig, load_email_config
 from src.site import StaticSiteBuilder
+from src.t3 import T3Thread
 
 console = Console()
 
@@ -49,19 +51,46 @@ def load_config() -> dict:
     return {}
 
 
-def codex_from_config(config: dict) -> CodexCLI:
+def engines_from_config(config: dict) -> list[WriterEngine]:
+    """Build the writers from `ai` in config, in the order they are tried.
+
+    `ai.engine` picks how the writer runs. With `t3`, `ai.t3.fallbacks` lists
+    further provider/model pairs to try when the first cannot write the issue.
+    """
     ai = config.get("ai", {}) or {}
-    model = ai.get("model")
-    if not model:
-        raise click.ClickException("Set ai.model in config/config.yaml")
-    return CodexCLI(
-        model=str(model),
-        reasoning_effort=str(ai.get("reasoning_effort", "medium")),
-        search=bool(ai.get("web_search", True)),
-        sandbox=str(ai.get("sandbox", "read-only")),
-        ignore_user_config=bool(ai.get("ignore_user_config", True)),
-        timeout_seconds=int(ai.get("timeout_seconds", 1800)),
-    )
+    engine = str(ai.get("engine", "t3"))
+    search = bool(ai.get("web_search", True))
+    timeout_seconds = int(ai.get("timeout_seconds", 1800))
+    settings = ai.get(engine, {}) or {}
+    if not settings.get("model"):
+        raise click.ClickException(f"Set ai.{engine}.model in config/config.yaml")
+    if engine == "t3":
+        choices = [settings, *(settings.get("fallbacks") or [])]
+        for choice in choices:
+            if not choice.get("provider") or not choice.get("model"):
+                raise click.ClickException("Every ai.t3 writer needs a provider and a model in config/config.yaml")
+        return [
+            T3Thread(
+                provider=str(choice["provider"]),
+                model=str(choice["model"]),
+                options={str(k): str(v) for k, v in (choice.get("options") or {}).items()},
+                workspace=Path(str(settings.get("workspace", T3Thread.workspace))),
+                binary=str(settings.get("binary", T3Thread.binary)),
+                search=search,
+                timeout_seconds=timeout_seconds,
+            )
+            for choice in choices
+        ]
+    if engine == "codex":
+        return [CodexCLI(
+            model=str(settings["model"]),
+            reasoning_effort=str(settings.get("reasoning_effort", "medium")),
+            search=search,
+            sandbox=str(settings.get("sandbox", "read-only")),
+            ignore_user_config=bool(settings.get("ignore_user_config", True)),
+            timeout_seconds=timeout_seconds,
+        )]
+    raise click.ClickException(f"Unknown ai.engine {engine!r}; use t3 or codex")
 
 
 def new_site_builder(config: dict, state: Optional[BlogState] = None) -> tuple[dict, StaticSiteBuilder]:
@@ -208,10 +237,12 @@ def run_blog_pipeline(config: dict, max_bookmarks: int, dry_run: bool, email_con
     if linked:
         console.print(f"Fetched {linked} linked tweets for extra context")
 
-    codex = codex_from_config(config)
-    console.print(f"\n[bold]Step 2: Writing the issue with {codex.model}[/bold] (web search {'on' if codex.search else 'off'})")
-    writer = CodexBlogWriter(codex, automatic_cover_image=bool(paths["automatic_cover_image"]))
+    engines = engines_from_config(config)
+    order = ", then ".join(engine.label for engine in engines)
+    console.print(f"\n[bold]Step 2: Writing the issue with {order}[/bold] (web search {'on' if engines[0].search else 'off'})")
+    writer = BlogWriter(engines, automatic_cover_image=bool(paths["automatic_cover_image"]))
     post = writer.write_post(context_to_brief(bookmarks, preference_brief=state.preference_brief()), bookmarks)
+    console.print(f"Written by {writer.written_by}")
 
     console.print("\n[bold]Step 3: Rendering static site[/bold]")
     state.save_bookmark_contexts(post.slug, bookmarks)

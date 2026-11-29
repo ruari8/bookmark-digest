@@ -1,15 +1,39 @@
 # Bookmark Notes configuration
 
-# Writer: Codex CLI, using the machine's `codex login` (ChatGPT subscription).
-# Check which models the account can use with `codex debug models`.
+# Writer. `engine` picks which subscription pays for the weekly issue:
+#   t3     T3 Code on this machine, driving the official Claude Code / Codex /
+#          Antigravity harness with its own sign-in. Switch subscription by
+#          changing t3.provider and t3.model. List them with T3's
+#          orchestrator capabilities, or Settings -> Providers in the app.
+#   codex  `codex exec` with this machine's `codex login` (ChatGPT plan).
+#          `codex debug models` lists the models the account can use.
 ai:
-  model: "gpt-6.1-sol"
-  reasoning_effort: "medium"   # low | medium | high
+  engine: "t3"
   web_search: true             # live web search for deep dives on bookmarked items
-  sandbox: "read-only"
-  # Ignore ~/.codex/config.toml (auth still works) so personal config can't break the weekly run.
-  ignore_user_config: true
   timeout_seconds: 1800
+  t3:
+    provider: "antigravity"    # antigravity | claudeAgent | codex
+    model: "gemini-4-neon"     # e.g. claude-opus-5-5 (claudeAgent), gpt-6.2-sol (codex)
+    options:                   # model options as T3 names them
+      thought_level: "high"    # claudeAgent: effort, codex: reasoningEffort
+    # Tried in order when the writer above fails or returns something that is
+    # not an issue (out of usage, sign-in expired, model retired). If every
+    # writer fails, the run fails and the alert email lists each error.
+    fallbacks:
+      - provider: "claudeAgent"
+        model: "claude-opus-5-5"
+        options:
+          effort: "high"
+    # Empty folder registered as its own T3 project on first run, so the agent
+    # never starts inside this repo (which holds the X cookies and Resend key).
+    workspace: "~/.local/share/bookmark-digest/t3-workspace"
+    binary: "t3"               # bare name: PATH, then ~/.t3/bin/t3 (Mac), ~/.local/bin/t3 (Linux)
+  codex:
+    model: "gpt-6.1-sol"
+    reasoning_effort: "medium" # low | medium | high
+    sandbox: "read-only"
+    # Ignore ~/.codex/config.toml (auth still works) so personal config can't break the weekly run.
+    ignore_user_config: true
 
 # Static site
 blog:

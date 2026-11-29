@@ -25,6 +25,10 @@ class CodexCLI:
     binary: str = "codex"
     timeout_seconds: int = 1800
 
+    @property
+    def label(self) -> str:
+        return f"{self.model} via Codex CLI"
+
     def command(self, output_path: Path) -> list[str]:
         command = [
             self.binary,
