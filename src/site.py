@@ -12,10 +12,11 @@ from __future__ import annotations
 import hashlib
 import html
 import re
+import shutil
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
@@ -32,9 +33,13 @@ from .blog import (
 
 console = Console()
 
-ASSET_VERSION = "20261101-1"
+ASSET_VERSION = "20261129-1"
 SAFE_URL_SCHEMES = {"http", "https", "mailto"}
 URL_SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*):")
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+# How the writer names a file from its `media/` folder in the issue Markdown.
+POSTER_SUFFIX = "-poster"
+WRITER_MEDIA_RE = re.compile(r"(?:\./)?media/([A-Za-z0-9._-]+)")
 
 
 class StaticSiteBuilder:
@@ -115,7 +120,7 @@ class StaticSiteBuilder:
                 if line.startswith("## ") and line[3:].strip().lower() not in {"source trail", "sources"}
             ],
             "minutes": max(1, round(len(body.split()) / 230)),
-            "html": markdown_to_html(body),
+            "html": markdown_to_html(body, media=self._inline_media),
             "url": f"{self.base_url}/posts/{slug}/",
             "bookmarks": self.state.bookmarks_for_post(slug) if self.state else [],
         }
@@ -357,18 +362,72 @@ class StaticSiteBuilder:
 
     # ----------------------------------------------------------------- media
 
+    def stage_media(self, tweets: list[TweetContext]) -> tuple[dict[str, str], list[Path]]:
+        """Download the tweets' images and videos for the writer to look at.
+
+        Returns the brief's map from remote URL to `media/<file>`, and the
+        files themselves. They are the same cached copies the site serves, so
+        a file the writer embeds is already published.
+        """
+        names: dict[str, str] = {}
+        files: list[Path] = []
+        for tweet in tweets:
+            for media in tweet.media:
+                for url in (media.url, media.video_url):
+                    if not url or url in names:
+                        continue
+                    cached = self._cache_media_url(url)
+                    if cached.startswith("/media/"):
+                        names[url] = cached[1:]
+                        files.append(self.site_dir / cached[1:])
+                if media.url in names and media.video_url in names:
+                    self._save_poster(self.site_dir / names[media.video_url], self.site_dir / names[media.url])
+        return names, files
+
+    @staticmethod
+    def _poster_path(video: Path, extension: str) -> Path:
+        return video.with_name(f"{video.stem}{POSTER_SUFFIX}{extension}")
+
+    def _save_poster(self, video: Path, still: Path) -> None:
+        """Keep a video's still frame under the video's own name, so an
+        embedded video finds its poster without knowing which tweet it came from."""
+        poster = self._poster_path(video, still.suffix)
+        if not poster.exists():
+            shutil.copy2(still, poster)
+
+    def _inline_media(self, src: str) -> tuple[str, str]:
+        """Where an image or video in the issue body should load from, and its poster.
+
+        An empty URL drops the element: the writer named a file that is not there.
+        """
+        match = WRITER_MEDIA_RE.fullmatch(src)
+        if match:
+            target = self.site_dir / "media" / match.group(1)
+            if not target.is_file():
+                console.print(f"[yellow]Issue embeds media that does not exist: {src}[/yellow]")
+                return "", ""
+            posters = [self._poster_path(target, extension) for extension in sorted(IMAGE_EXTENSIONS)]
+            poster = next((f"/media/{path.name}" for path in posters if path.is_file()), "")
+            return f"/media/{target.name}", poster
+        # Any other image is one the writer found while researching. It stays a
+        # remote link: fetching a URL chosen by the model from this machine
+        # could be pointed at a local service and publish what it returns.
+        return src, ""
+
+    def _media_target(self, url: str) -> Path:
+        extension = Path(urlparse(url).path).suffix.lower()
+        if extension not in IMAGE_EXTENSIONS | {".mp4"}:
+            extension = ".bin"
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
+        return self.site_dir / "media" / f"{digest}{extension}"
+
     def _cache_media_url(self, url: str) -> str:
         """Download remote media into site/media so pages never hotlink X."""
         if not self.cache_remote_media or not url.startswith(("http://", "https://")):
             return url
 
-        extension = Path(urlparse(url).path).suffix.lower()
-        if extension not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4"}:
-            extension = ".bin"
-        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
-        media_dir = self.site_dir / "media"
-        media_dir.mkdir(parents=True, exist_ok=True)
-        target = media_dir / f"{digest}{extension}"
+        target = self._media_target(url)
+        target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists() and target.stat().st_size > 0:
             return f"/media/{target.name}"
 
@@ -428,20 +487,71 @@ def parse_front_matter(text: str) -> tuple[dict[str, str], str]:
     return metadata, text[end + 4 :].strip()
 
 
-def markdown_to_html(markdown_text: str) -> str:
+def markdown_to_html(markdown_text: str, media: Optional[Callable[[str], tuple[str, str]]] = None) -> str:
     """Render model-written Markdown with raw HTML disabled and unsafe links dropped.
 
     Post bodies are written by a model that read untrusted tweets and web
     pages, so a prompt-injected <script> or javascript: link must not reach
     the public site.
+
+    `media` maps an image source to the URL to load and a poster URL (see
+    `StaticSiteBuilder._inline_media`). An `.mp4` becomes a video player, and
+    an image or video on a line of its own becomes a captioned figure.
     """
     import markdown as markdown_lib
     from markdown.treeprocessors import Treeprocessor
+    from xml.etree.ElementTree import SubElement
+
+    def remove(parent, child):
+        """Drop `child` but keep the text that followed it."""
+        siblings = list(parent)
+        index = siblings.index(child)
+        if child.tail:
+            if index:
+                siblings[index - 1].tail = (siblings[index - 1].tail or "") + child.tail
+            else:
+                parent.text = (parent.text or "") + child.tail
+        parent.remove(child)
+
+    class InlineMedia(Treeprocessor):
+        def run(self, root):
+            emptied = []
+            for parent in list(root.iter()):
+                for child in list(parent):
+                    if child.tag != "img":
+                        continue
+                    src, poster = media(child.get("src") or "") if media else (child.get("src") or "", "")
+                    if not src:
+                        remove(parent, child)
+                        if parent.tag == "p" and not len(parent) and not (parent.text or "").strip():
+                            emptied.append(parent)
+                        continue
+                    child.set("src", src)
+                    caption = (child.get("alt") or "").strip()
+                    if urlparse(src).path.lower().endswith(".mp4"):
+                        child.tag = "video"
+                        child.attrib.pop("alt", None)
+                        child.attrib.pop("title", None)
+                        child.attrib.update({"controls": "controls", "playsinline": "playsinline", "preload": "none"})
+                        if caption:
+                            child.set("aria-label", caption)
+                        if poster:
+                            child.set("poster", poster)
+                    else:
+                        child.set("loading", "lazy")
+                    alone = parent.tag == "p" and len(parent) == 1 and not (parent.text or "").strip() and not (child.tail or "").strip()
+                    if alone:
+                        parent.tag = "figure"
+                        if caption:
+                            SubElement(parent, "figcaption").text = caption
+            for grandparent in list(root.iter()):
+                for paragraph in [child for child in grandparent if child in emptied]:
+                    remove(grandparent, paragraph)
 
     class DropUnsafeUrls(Treeprocessor):
         def run(self, root):
             for element in root.iter():
-                for attribute in ("href", "src"):
+                for attribute in ("href", "src", "poster"):
                     value = element.get(attribute)
                     if value is not None and not is_safe_url(value):
                         del element.attrib[attribute]
@@ -449,6 +559,7 @@ def markdown_to_html(markdown_text: str) -> str:
     md = markdown_lib.Markdown(extensions=["tables", "fenced_code", "sane_lists", "smarty"])
     md.preprocessors.deregister("html_block")
     md.inlinePatterns.deregister("html")
+    md.treeprocessors.register(InlineMedia(md), "inline_media", 1)
     md.treeprocessors.register(DropUnsafeUrls(md), "drop_unsafe_urls", 0)
     return md.convert(markdown_text)
 
@@ -796,6 +907,10 @@ a:hover { color: var(--red); }
 .issue-body h3 { margin: 2rem 0 0.5rem; font-size: 1.2rem; }
 .issue-body blockquote { margin: 1.5rem 0; padding: 0 0 0 1.1rem; border-left: 2px solid var(--red); font-style: italic; }
 .issue-body img { max-width: 100%; height: auto; border: 1px solid var(--hairline); }
+.issue-body video { display: block; max-width: 100%; max-height: 32rem; background: var(--hairline); border: 1px solid var(--hairline); }
+.issue-body figure { margin: 1.75rem 0; }
+.issue-body figure img, .issue-body figure video { display: block; max-height: 36rem; width: auto; margin: 0 auto; }
+.issue-body figcaption { margin-top: 0.5rem; font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.02em; line-height: 1.45; color: var(--muted); text-align: center; text-wrap: balance; }
 .issue-body code { font-family: var(--mono); font-size: 0.85em; background: color-mix(in srgb, var(--hairline) 45%, transparent); padding: 0.05em 0.3em; }
 .issue-body pre { overflow-x: auto; padding: 1rem; border: 1px solid var(--hairline); font-size: 0.85rem; }
 .issue-body pre code { background: none; padding: 0; }

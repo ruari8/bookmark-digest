@@ -1,4 +1,4 @@
-"""Writer engine that runs one T3 Code thread and returns the agent's reply.
+"""Writer engine that runs one T3 Code thread and returns the agent's replies.
 
 T3 Code drives the official harnesses (Claude Code, Codex, Antigravity) signed
 in with this machine's own subscriptions, so switching subscription means
@@ -16,6 +16,7 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Sequence
 
 # The error `t3 project add` gives for a folder that is already a project.
 ALREADY_REGISTERED = "ProjectAlreadyExistsError"
@@ -72,12 +73,35 @@ class T3Thread:
         command += ["--wait", "--json"]
         return command
 
-    def run(self, prompt: str) -> str:
+    def send_command(self, thread_id: str) -> list[str]:
+        return [resolve_binary(self.binary), "thread", "send", thread_id, "-", "--wait", "--json"]
+
+    def run(self, prompts: Sequence[str], media: Sequence[Path] = ()) -> list[str]:
+        """Run one thread, one turn per prompt, and return each turn's reply.
+
+        `media` files are put in `media/` inside the workspace, where the
+        agent starts, replacing whatever an earlier run left there.
+        """
         workspace = Path(self.workspace).expanduser()
         workspace.mkdir(parents=True, exist_ok=True)
         self._register(workspace)
+        self._stage_media(workspace / "media", media)
         title = f"Bookmark Notes issue {datetime.now():%Y-%m-%d}"
-        return _reply(self._run(self.command(title), prompt, self.timeout_seconds))
+        thread_id, reply = _result(self._run(self.command(title), prompts[0], self.timeout_seconds))
+        replies = [reply]
+        for prompt in prompts[1:]:
+            _, reply = _result(self._run(self.send_command(thread_id), prompt, self.timeout_seconds))
+            replies.append(reply)
+        return replies
+
+    @staticmethod
+    def _stage_media(folder: Path, media: Sequence[Path]) -> None:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        for source in media:
+            # A copy, not a link: these are the files the site serves, and the
+            # agent's tools may rewrite what is in its folder.
+            shutil.copy2(source, folder / source.name)
 
     def _register(self, workspace: Path) -> None:
         """Make the workspace its own T3 project.
@@ -118,11 +142,12 @@ def _result_json(stdout: str | None) -> dict | None:
     return None
 
 
-def _reply(result: subprocess.CompletedProcess) -> str:
+def _result(result: subprocess.CompletedProcess) -> tuple[str, str]:
+    """The thread id and reply of a finished turn. Raises if the turn did not complete."""
     data = _result_json(result.stdout)
     if data is None:
-        raise RuntimeError(f"t3 thread start failed (exit {result.returncode}): {_output(result)[-4000:]}")
-    thread = data.get("threadId", "?")
+        raise RuntimeError(f"t3 thread turn failed (exit {result.returncode}): {_output(result)[-4000:]}")
+    thread = str(data.get("threadId") or "?")
     if result.returncode == 2 or data.get("status") == "waiting":
         raise RuntimeError(
             f"T3 thread {thread} stopped to wait for an approval or an answer, and is still waiting in T3 Code. "
@@ -134,4 +159,4 @@ def _reply(result: subprocess.CompletedProcess) -> str:
     reply = (data.get("reply") or "").strip()
     if not reply:
         raise RuntimeError(f"T3 thread {thread} produced no reply")
-    return reply
+    return thread, reply

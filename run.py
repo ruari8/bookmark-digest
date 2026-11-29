@@ -6,10 +6,12 @@ Bookmark Notes: turn this week's X bookmarks into a static blog issue.
     python run.py --dry-run          # list what would go into the next issue
     python run.py --mode rebuild-site
     python run.py --mode serve       # local preview with private feedback controls
+    python run.py --mode ratings     # serve the email's one-click rating links
     python run.py --mode test-email
 """
 
 import json
+import os
 import sys
 import traceback
 from functools import partial
@@ -28,13 +30,15 @@ from src.blog import (
     BlogState,
     BlogWriter,
     WriterEngine,
+    all_tweets,
     context_to_brief,
+    past_issues_brief,
     resolve_blog_paths,
     send_blog_notification,
     send_failure_alert,
 )
-from src.codex import CodexCLI
-from src.emailer import EmailConfig, load_email_config
+from src.emailer import EmailConfig, load_dotenv, load_email_config
+from src.feedback import RatingRequestHandler, rating_url
 from src.site import StaticSiteBuilder
 from src.t3 import DEFAULT_WORKSPACE_ROOT, T3Thread
 
@@ -61,34 +65,21 @@ def _t3_option(key: object, value: object) -> str:
 
 
 def engines_from_config(config: dict) -> list[WriterEngine]:
-    """Build the writers from `ai` in config, in the order they are tried.
+    """Build the writers from `ai.t3` in config, in the order they are tried.
 
-    `ai.engine` picks how the writer runs. With `t3`, `ai.t3.fallbacks` lists
-    further provider/model pairs to try when the first cannot write the issue.
+    `ai.t3.fallbacks` lists further provider/model pairs to try when the first
+    cannot write the issue.
     """
     ai = config.get("ai") or {}
     if not isinstance(ai, dict):
         raise click.ClickException("ai in config/config.yaml must be a mapping")
-    engine = str(ai.get("engine") or "t3")
-    if engine not in ("t3", "codex"):
-        raise click.ClickException(f"Unknown ai.engine {engine!r}; use t3 or codex")
     search = bool(ai.get("web_search", True))
-    timeout_seconds = int(ai.get("timeout_seconds") or 1800)
-    settings = ai.get(engine) or {}
+    timeout_seconds = int(ai.get("timeout_seconds") or 2700)
+    settings = ai.get("t3") or {}
     if not isinstance(settings, dict):
-        raise click.ClickException(f"ai.{engine} in config/config.yaml must be a mapping")
+        raise click.ClickException("ai.t3 in config/config.yaml must be a mapping")
     if not settings.get("model"):
-        raise click.ClickException(f"Set ai.{engine}.model in config/config.yaml")
-    if engine == "codex":
-        return [CodexCLI(
-            model=str(settings["model"]),
-            reasoning_effort=str(settings.get("reasoning_effort", "medium")),
-            search=search,
-            sandbox=str(settings.get("sandbox", "read-only")),
-            ignore_user_config=bool(settings.get("ignore_user_config", True)),
-            timeout_seconds=timeout_seconds,
-        )]
-
+        raise click.ClickException("Set ai.t3.model in config/config.yaml")
     fallbacks = settings.get("fallbacks") or []
     if not isinstance(fallbacks, list):
         raise click.ClickException("ai.t3.fallbacks in config/config.yaml must be a list")
@@ -111,6 +102,14 @@ def engines_from_config(config: dict) -> list[WriterEngine]:
             timeout_seconds=timeout_seconds,
         ))
     return engines
+
+
+def feedback_settings(config: dict) -> tuple[str, int]:
+    """The secret that signs rating links (empty when not set up) and the rating server's port."""
+    section = config.get("feedback") or {}
+    load_dotenv()
+    secret = os.getenv(str(section.get("secret_env") or "FEEDBACK_SECRET"), "")
+    return secret, int(section.get("port") or 8023)
 
 
 def new_site_builder(config: dict, state: Optional[BlogState] = None) -> tuple[dict, StaticSiteBuilder]:
@@ -206,6 +205,18 @@ def serve_blog_site(config: dict, port: int):
     server.serve_forever()
 
 
+def serve_ratings(config: dict, port: Optional[int]):
+    """Serve the email's one-click rating links (`/rate`) on localhost, for nginx to proxy."""
+    paths = resolve_blog_paths(config)
+    secret, configured_port = feedback_settings(config)
+    if not secret:
+        raise click.ClickException("Set FEEDBACK_SECRET in .env to serve rating links")
+    handler = partial(RatingRequestHandler, state_path=paths["state_path"], secret=secret, base_url=str(paths["base_url"]))
+    server = ThreadingHTTPServer(("127.0.0.1", port or configured_port), handler)
+    console.print(f"[green]Serving rating links[/green]: http://127.0.0.1:{server.server_port}/rate")
+    server.serve_forever()
+
+
 def send_test_blog_email(config: dict, email_config: EmailConfig):
     paths = resolve_blog_paths(config)
     post = BlogPost(
@@ -258,22 +269,43 @@ def run_blog_pipeline(config: dict, max_bookmarks: int, dry_run: bool, email_con
     if linked:
         console.print(f"Fetched {linked} linked tweets for extra context")
 
-    order = ", then ".join(engine.label for engine in engines)
-    console.print(f"\n[bold]Step 2: Writing the issue with {order}[/bold] (web search {'on' if engines[0].search else 'off'})")
-    writer = BlogWriter(engines, automatic_cover_image=bool(paths["automatic_cover_image"]))
-    post = writer.write_post(context_to_brief(bookmarks, preference_brief=state.preference_brief()), bookmarks)
-    console.print(f"Written by {writer.written_by}")
+    console.print("\n[bold]Step 2: Collecting media and past issues[/bold]")
+    media_names, media_files = builder.stage_media(all_tweets(bookmarks))
+    console.print(f"{len(media_files)} images and videos ready for the writer")
+    brief = context_to_brief(
+        bookmarks,
+        preference_brief=state.preference_brief(),
+        past_issues=past_issues_brief(state, str(paths["base_url"])),
+        media_files=media_names,
+    )
 
-    console.print("\n[bold]Step 3: Rendering static site[/bold]")
+    order = ", then ".join(engine.label for engine in engines)
+    console.print(f"\n[bold]Step 3: Researching and writing the issue with {order}[/bold] (web search {'on' if engines[0].search else 'off'})")
+    writer = BlogWriter(engines, automatic_cover_image=bool(paths["automatic_cover_image"]))
+    post = writer.write_post(brief, bookmarks, media=media_files)
+    console.print(f"Written by {writer.written_by}")
+    notes_path = Path(paths["state_path"]).parent / "research" / f"{post.slug}.md"
+    notes_path.parent.mkdir(parents=True, exist_ok=True)
+    notes_path.write_text(writer.research_notes + "\n")
+
+    console.print("\n[bold]Step 4: Rendering static site[/bold]")
     state.save_bookmark_contexts(post.slug, bookmarks)
     markdown_path, html_path = builder.write_post(post)
     state.save_post(post, markdown_path=markdown_path, html_path=html_path)
     post_url = f"{str(paths['base_url']).rstrip('/')}/posts/{post.slug}/"
 
     if email_config.enabled:
-        console.print("\n[bold]Step 4: Sending notification email[/bold]")
+        console.print("\n[bold]Step 5: Sending notification email[/bold]")
+        secret, _ = feedback_settings(config)
         try:
-            send_blog_notification(email_config, post, post_url)
+            send_blog_notification(
+                email_config,
+                post,
+                post_url,
+                bookmarks=[bundle.bookmark for bundle in bookmarks],
+                rating_url=partial(rating_url, str(paths["base_url"]), secret) if secret else None,
+                written_by=writer.written_by,
+            )
         except Exception as error:
             raise RuntimeError(f"Issue published at {post_url}, but the notification email failed: {error}") from error
 
@@ -283,7 +315,7 @@ def run_blog_pipeline(config: dict, max_bookmarks: int, dry_run: bool, email_con
 @click.command()
 @click.option(
     "--mode",
-    type=click.Choice(["blog", "serve", "rebuild-site", "test-email"]),
+    type=click.Choice(["blog", "serve", "ratings", "rebuild-site", "test-email"]),
     default="blog",
     show_default=True,
 )
@@ -291,16 +323,19 @@ def run_blog_pipeline(config: dict, max_bookmarks: int, dry_run: bool, email_con
 @click.option("--dry-run", is_flag=True, help="List new bookmarks without writing or publishing.")
 @click.option("--email/--no-email", "email_enabled", default=None, help="Override email.enabled.")
 @click.option("--email-to", type=str, default=None, help="Override recipients (comma-separated).")
-@click.option("--port", type=int, default=8000, show_default=True, help="Port for --mode serve.")
-def main(mode: str, max_bookmarks: int, dry_run: bool, email_enabled: Optional[bool], email_to: Optional[str], port: int):
+@click.option("--port", type=int, default=None, help="Port for --mode serve (default 8000) or ratings (default feedback.port).")
+def main(mode: str, max_bookmarks: int, dry_run: bool, email_enabled: Optional[bool], email_to: Optional[str], port: Optional[int]):
     """Turn this week's X bookmarks into a Bookmark Notes issue."""
     config = load_config()
 
     if mode == "serve":
-        serve_blog_site(config, port=port)
+        serve_blog_site(config, port=port or 8000)
         return
     if mode == "rebuild-site":
         rebuild_blog_site(config)
+        return
+    if mode == "ratings":
+        serve_ratings(config, port=port)
         return
 
     email_config = load_email_config(config, enabled_override=email_enabled, recipients_override=email_to)
