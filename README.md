@@ -57,13 +57,8 @@ Cron (Sunday 09:00):
 **`t3` (default).** Starts one T3 Code thread with `t3 thread start ... --wait --json`.
 T3 drives the official harness (Claude Code, Codex or Antigravity) with this
 machine's own sign-in, so changing subscription means changing `ai.t3.provider`
-and `ai.t3.model`. The thread runs in an empty folder (`ai.t3.workspace`) that is
-registered as its own T3 project on first run, so the agent never starts inside
-this repo, which holds the X cookies and the Resend key. `t3 thread start` has no
-read-only sandbox flag, so the prompt forbids shell commands and file access, and
-the pipeline fetches all X context before the writer starts. Each issue appears as a
-"Bookmark Notes issue <date>" thread in T3 Code. If the thread stops to ask for
-approval, the run fails and emails an alert.
+and `ai.t3.model`. Each issue appears as a "Bookmark Notes issue <date>" thread
+in T3 Code, so you can open it and see what the writer searched and read.
 
 `ai.t3.fallbacks` lists further provider/model pairs, tried in order when the
 writer before them fails or returns something that is not an issue (out of
@@ -71,6 +66,31 @@ usage, sign-in expired, model retired). The checked-in config writes with Gemini
 4 Neon and falls back to Claude Opus 5.5. If every writer fails, the run fails
 and the alert email lists each error. The log line `Written by ...` says which
 one wrote the issue.
+
+Each provider runs in its own folder, `<ai.t3.workspace_root>/<provider>`, which
+the pipeline registers as its own T3 project. That lets each have its own
+runtime mode, set in the T3 app (Settings, pick the project) or under
+`projectSettingsOverrides` in T3's `settings.json`:
+
+| Provider | Runtime mode | Why |
+|---|---|---|
+| `antigravity` | `full-access` | Any stricter mode stops for approval, even on a web search |
+| `claudeAgent` | `auto` | Web search and tools run unattended; Claude Code's auto-mode checks block risky actions |
+
+A thread that stops for approval counts as a failed writer: the next one is
+tried, and the stopped thread stays waiting in T3 until you dismiss it.
+
+**There is no sandbox on this path.** The agent runs as the user that runs T3
+and reads untrusted tweets and web pages. With `full-access` it can run any
+command that user can, so a page that tricks it could read this repo's X cookies
+and Resend key or change the machine. The separate folder only sets where the
+agent starts. The prompt tells the writer not to run commands or touch files,
+which is a request, not a control. `codex exec --sandbox read-only` was stricter.
+To contain it properly, run T3 for the writer as a separate Unix user with no
+access to anything else.
+
+A writer that times out is not stopped in T3: the pipeline moves on to the next
+writer while that thread may still be running and using its subscription.
 
 **`codex`.** Runs `codex exec` with `-c web_search="live"` and a read-only sandbox,
 using `codex login`. (`codex --search` only affects the interactive TUI; `codex

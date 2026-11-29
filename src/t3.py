@@ -3,6 +3,9 @@
 T3 Code drives the official harnesses (Claude Code, Codex, Antigravity) signed
 in with this machine's own subscriptions, so switching subscription means
 changing `provider` and `model` in config, not code.
+
+There is no sandbox here. The agent runs as the user that runs T3, with the
+tools its T3 project's runtime mode allows (see README, "The writer").
 """
 
 from __future__ import annotations
@@ -14,7 +17,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-UNREGISTERED_PROJECT = "No T3 Code project matches"
+ALREADY_REGISTERED = "already exists"
+# Each provider gets its own folder under this root, so each is its own T3
+# project and can have its own runtime mode.
+DEFAULT_WORKSPACE_ROOT = "~/.local/share/bookmark-digest/t3"
 # Where T3's installers put the launcher: macOS desktop app, then `t3 install` on Linux.
 KNOWN_BINARIES = ("~/.t3/bin/t3", "~/.local/bin/t3")
 
@@ -37,11 +43,11 @@ def resolve_binary(binary: str) -> str:
 class T3Thread:
     provider: str
     model: str
+    # A folder of its own, registered as its own T3 project.
+    workspace: Path
     options: dict[str, str] = field(default_factory=dict)
-    # An empty folder of its own, so the agent never starts inside this repo
-    # (which holds the X cookies and the Resend key).
-    workspace: Path = Path("~/.local/share/bookmark-digest/t3-workspace")
     binary: str = "t3"
+    # Only changes the prompt. T3 has no switch for the agent's web tools.
     search: bool = True
     timeout_seconds: int = 1800
 
@@ -68,50 +74,58 @@ class T3Thread:
     def run(self, prompt: str) -> str:
         workspace = Path(self.workspace).expanduser()
         workspace.mkdir(parents=True, exist_ok=True)
+        self._register(workspace)
         title = f"Bookmark Notes issue {datetime.now():%Y-%m-%d}"
-        result = self._start(title, prompt)
-        if result.returncode != 0 and UNREGISTERED_PROJECT in _output(result):
-            self._register(workspace)
-            result = self._start(title, prompt)
-        return _reply(result)
+        return _reply(self._run(self.command(title), prompt, self.timeout_seconds))
 
-    def _start(self, title: str, prompt: str) -> subprocess.CompletedProcess:
+    def _register(self, workspace: Path) -> None:
+        """Make the workspace its own T3 project.
+
+        `t3 thread start` takes "a path inside a project", so without this a
+        project registered higher up (the home folder, say) would claim the
+        thread and run it there, with that project's runtime mode.
+        """
+        command = [resolve_binary(self.binary), "project", "add", str(workspace), "--title", f"bookmark-digest writer ({self.provider})"]
+        added = self._run(command, None, 60)
+        if added.returncode != 0 and ALREADY_REGISTERED not in _output(added):
+            raise RuntimeError(f"t3 project add failed: {_output(added)[-2000:]}")
+
+    def _run(self, command: list[str], prompt: str | None, timeout: int) -> subprocess.CompletedProcess:
         try:
-            return subprocess.run(
-                self.command(title),
-                input=prompt,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-            )
+            return subprocess.run(command, input=prompt, capture_output=True, text=True, timeout=timeout)
         except FileNotFoundError as error:
             raise RuntimeError(f"{self.binary} not found; install T3 Code on this machine") from error
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError(f"T3 thread gave no result within {self.timeout_seconds}s") from error
-
-    def _register(self, workspace: Path) -> None:
-        added = subprocess.run(
-            [resolve_binary(self.binary), "project", "add", str(workspace), "--title", "bookmark-digest writer"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if added.returncode != 0:
-            raise RuntimeError(f"t3 project add failed: {_output(added)[-2000:]}")
+            # Only the `t3` client is stopped. The thread itself keeps running in T3.
+            raise RuntimeError(f"`t3 {command[1]} {command[2]}` gave no result within {timeout}s") from error
 
 
 def _output(result: subprocess.CompletedProcess) -> str:
     return f"{result.stdout or ''}\n{result.stderr or ''}".strip()
 
 
+def _result_json(stdout: str | None) -> dict | None:
+    """The JSON object `--json` prints, even if log lines come before it."""
+    for line in reversed((stdout or "").strip().splitlines()):
+        if line.lstrip().startswith("{"):
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                return None
+            return data if isinstance(data, dict) else None
+    return None
+
+
 def _reply(result: subprocess.CompletedProcess) -> str:
-    try:
-        data = json.loads(result.stdout)
-    except (json.JSONDecodeError, TypeError):
-        raise RuntimeError(f"t3 thread start failed (exit {result.returncode}): {_output(result)[-4000:]}") from None
+    data = _result_json(result.stdout)
+    if data is None:
+        raise RuntimeError(f"t3 thread start failed (exit {result.returncode}): {_output(result)[-4000:]}")
     thread = data.get("threadId", "?")
-    if result.returncode == 2:
-        raise RuntimeError(f"T3 thread {thread} stopped to ask a question or wait for approval; answer it in T3 Code")
+    if result.returncode == 2 or data.get("status") == "waiting":
+        raise RuntimeError(
+            f"T3 thread {thread} stopped to wait for an approval or an answer, and is still waiting in T3 Code. "
+            "Its project's runtime mode is too strict for this provider (see README)"
+        )
     if data.get("status") != "completed" or result.returncode != 0:
         detail = data.get("error") or data.get("reply") or _output(result)
         raise RuntimeError(f"T3 thread {thread} ended {data.get('status')!r}: {str(detail)[-4000:]}")
