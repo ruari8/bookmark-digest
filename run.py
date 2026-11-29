@@ -26,7 +26,8 @@ from src.blog import (
     BirdContextFetcher,
     BlogPost,
     BlogState,
-    CodexBlogWriter,
+    BlogWriter,
+    WriterEngine,
     context_to_brief,
     resolve_blog_paths,
     send_blog_notification,
@@ -35,6 +36,7 @@ from src.blog import (
 from src.codex import CodexCLI
 from src.emailer import EmailConfig, load_email_config
 from src.site import StaticSiteBuilder
+from src.t3 import DEFAULT_WORKSPACE_ROOT, T3Thread
 
 console = Console()
 
@@ -49,19 +51,66 @@ def load_config() -> dict:
     return {}
 
 
-def codex_from_config(config: dict) -> CodexCLI:
-    ai = config.get("ai", {}) or {}
-    model = ai.get("model")
-    if not model:
-        raise click.ClickException("Set ai.model in config/config.yaml")
-    return CodexCLI(
-        model=str(model),
-        reasoning_effort=str(ai.get("reasoning_effort", "medium")),
-        search=bool(ai.get("web_search", True)),
-        sandbox=str(ai.get("sandbox", "read-only")),
-        ignore_user_config=bool(ai.get("ignore_user_config", True)),
-        timeout_seconds=int(ai.get("timeout_seconds", 1800)),
-    )
+def _t3_option(key: object, value: object) -> str:
+    """T3 option values as its CLI spells them (YAML `true` is `true`, not `True`)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None or isinstance(value, (dict, list)):
+        raise click.ClickException(f"ai.t3 option {key!r} needs a plain value in config/config.yaml")
+    return str(value)
+
+
+def engines_from_config(config: dict) -> list[WriterEngine]:
+    """Build the writers from `ai` in config, in the order they are tried.
+
+    `ai.engine` picks how the writer runs. With `t3`, `ai.t3.fallbacks` lists
+    further provider/model pairs to try when the first cannot write the issue.
+    """
+    ai = config.get("ai") or {}
+    if not isinstance(ai, dict):
+        raise click.ClickException("ai in config/config.yaml must be a mapping")
+    engine = str(ai.get("engine") or "t3")
+    if engine not in ("t3", "codex"):
+        raise click.ClickException(f"Unknown ai.engine {engine!r}; use t3 or codex")
+    search = bool(ai.get("web_search", True))
+    timeout_seconds = int(ai.get("timeout_seconds") or 1800)
+    settings = ai.get(engine) or {}
+    if not isinstance(settings, dict):
+        raise click.ClickException(f"ai.{engine} in config/config.yaml must be a mapping")
+    if not settings.get("model"):
+        raise click.ClickException(f"Set ai.{engine}.model in config/config.yaml")
+    if engine == "codex":
+        return [CodexCLI(
+            model=str(settings["model"]),
+            reasoning_effort=str(settings.get("reasoning_effort", "medium")),
+            search=search,
+            sandbox=str(settings.get("sandbox", "read-only")),
+            ignore_user_config=bool(settings.get("ignore_user_config", True)),
+            timeout_seconds=timeout_seconds,
+        )]
+
+    fallbacks = settings.get("fallbacks") or []
+    if not isinstance(fallbacks, list):
+        raise click.ClickException("ai.t3.fallbacks in config/config.yaml must be a list")
+    workspace_root = Path(str(settings.get("workspace_root") or DEFAULT_WORKSPACE_ROOT))
+    engines = []
+    for choice in [settings, *fallbacks]:
+        if not isinstance(choice, dict) or not choice.get("provider") or not choice.get("model"):
+            raise click.ClickException("Every ai.t3 writer needs a provider and a model in config/config.yaml")
+        options = choice.get("options") or {}
+        if not isinstance(options, dict):
+            raise click.ClickException("ai.t3 options in config/config.yaml must be a mapping")
+        provider = str(choice["provider"])
+        engines.append(T3Thread(
+            provider=provider,
+            model=str(choice["model"]),
+            workspace=workspace_root / provider,
+            options={str(key): _t3_option(key, value) for key, value in options.items()},
+            binary=str(settings.get("binary") or "t3"),
+            search=search,
+            timeout_seconds=timeout_seconds,
+        ))
+    return engines
 
 
 def new_site_builder(config: dict, state: Optional[BlogState] = None) -> tuple[dict, StaticSiteBuilder]:
@@ -176,6 +225,7 @@ def send_test_blog_email(config: dict, email_config: EmailConfig):
 
 def run_blog_pipeline(config: dict, max_bookmarks: int, dry_run: bool, email_config: EmailConfig):
     """Fetch new bookmarks, write and render an issue, then checkpoint and notify."""
+    engines = engines_from_config(config)  # Config mistakes fail here, before any fetching.
     paths = resolve_blog_paths(config)
     state = BlogState(paths["state_path"])
     paths, builder = new_site_builder(config, state=state)
@@ -208,10 +258,11 @@ def run_blog_pipeline(config: dict, max_bookmarks: int, dry_run: bool, email_con
     if linked:
         console.print(f"Fetched {linked} linked tweets for extra context")
 
-    codex = codex_from_config(config)
-    console.print(f"\n[bold]Step 2: Writing the issue with {codex.model}[/bold] (web search {'on' if codex.search else 'off'})")
-    writer = CodexBlogWriter(codex, automatic_cover_image=bool(paths["automatic_cover_image"]))
+    order = ", then ".join(engine.label for engine in engines)
+    console.print(f"\n[bold]Step 2: Writing the issue with {order}[/bold] (web search {'on' if engines[0].search else 'off'})")
+    writer = BlogWriter(engines, automatic_cover_image=bool(paths["automatic_cover_image"]))
     post = writer.write_post(context_to_brief(bookmarks, preference_brief=state.preference_brief()), bookmarks)
+    console.print(f"Written by {writer.written_by}")
 
     console.print("\n[bold]Step 3: Rendering static site[/bold]")
     state.save_bookmark_contexts(post.slug, bookmarks)
