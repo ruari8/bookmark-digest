@@ -11,12 +11,12 @@ tools its T3 project's runtime mode allows (see README, "The writer").
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Sequence
 
 # The error `t3 project add` gives for a folder that is already a project.
 ALREADY_REGISTERED = "ProjectAlreadyExistsError"
@@ -99,11 +99,9 @@ class T3Thread:
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         for source in media:
-            target = folder / source.name
-            try:
-                os.link(source, target)  # No second copy of a large video when on one disk.
-            except OSError:
-                shutil.copy2(source, target)
+            # A copy, not a link: these are the files the site serves, and the
+            # agent's tools may rewrite what is in its folder.
+            shutil.copy2(source, folder / source.name)
 
     def _register(self, workspace: Path) -> None:
         """Make the workspace its own T3 project.

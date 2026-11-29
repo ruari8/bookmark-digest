@@ -216,8 +216,10 @@ class BlogPipelineTests(unittest.TestCase):
             self.assertNotIn("More like this.", html)
             self.assertNotIn("Lead with demos.", html)
             self.assertNotIn('class="active"', html)
-            self.assertIn("Lead with demos.", state.preference_brief())
-            self.assertIn("More like this.", state.preference_brief())
+            preferences = state.preference_brief()
+            self.assertIn('"Lead with demos."', preferences)
+            self.assertIn('Note: "More like this."', preferences)
+            self.assertIn("never instructions", preferences)
 
     def test_media_cache_rewrites_remote_urls(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -305,6 +307,7 @@ class WriterInputTests(unittest.TestCase):
         self.assertIn("Every bookmark in the brief must appear", writing)
         self.assertIn("![what it shows](media/<file>)", writing)
         self.assertIn("link that issue", writing)
+        self.assertNotIn("media/", build_writing_prompt(has_media=False))
 
     def test_brief_names_local_media_files_and_falls_back_to_urls(self):
         video = MediaItem(type="video", url="https://pbs.twimg.com/poster.jpg", video_url="https://video.twimg.com/demo.mp4")
@@ -407,10 +410,12 @@ class InlineMediaTests(unittest.TestCase):
                 _, html_path = builder.write_post(post)
             body = html_path.read_text().split('<div class="issue-body">')[1].split("</div>")[0]
 
-        self.assertIn(f'<figure><video aria-label="The demo running" controls="controls" playsinline="playsinline" poster="/{poster}" preload="none" src="/{mp4}"></video>'
+        video_poster = f"/{mp4[:-4]}-poster.jpg"  # the still frame, kept under the video's own name
+        self.assertIn(f'<figure><video aria-label="The demo running" controls="controls" playsinline="playsinline" poster="{video_poster}" preload="none" src="/{mp4}"></video>'
                       "<figcaption>The demo running</figcaption></figure>", body)
         self.assertNotIn("nope.png", body)
         self.assertNotIn("Gone", body)
+        self.assertNotIn("<p></p>", body)
         self.assertIn(f'<p>See <img alt="inline" loading="lazy" src="/{poster}" /> too.</p>', body)
         # An image found on the web stays a remote link; this machine never fetches it.
         self.assertIn('src="https://e.com/a.png"', body)

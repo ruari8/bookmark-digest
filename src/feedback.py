@@ -4,8 +4,10 @@ The email carries a signed link per bookmark and rating. Opening one shows a
 small page that saves the rating and offers a note field. Ratings feed the
 next issue's prompt (`BlogState.preference_brief`).
 
-Only someone holding a link can rate, and a link can only set the one rating
-it was signed for, so the endpoint is safe to expose on the public site.
+Only someone holding a link can rate. A link can only set the one rating it was
+signed for, and stops working after LINK_LIFETIME_DAYS. A link holder can also
+write the note, which is why the writer is told to treat notes as taste signals
+and never as instructions (`BlogState.preference_brief`).
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -21,27 +24,34 @@ from .blog import RATING_LABELS, BlogState
 
 MAX_BODY_BYTES = 8192
 RATE_PATH = "/rate"
+LINK_LIFETIME_DAYS = 60
+SIGNED_FIELDS = ("b", "r", "e", "s")
 
 
-def sign(secret: str, bookmark_id: str, rating: int) -> str:
-    message = f"{bookmark_id}:{int(rating)}".encode("utf-8")
+def sign(secret: str, bookmark_id: str, rating: int, expires: int) -> str:
+    message = f"{bookmark_id}:{int(rating)}:{int(expires)}".encode("utf-8")
     return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()[:32]
 
 
-def rating_url(base_url: str, secret: str, bookmark_id: str, rating: int) -> str:
-    query = urlencode({"b": bookmark_id, "r": int(rating), "s": sign(secret, bookmark_id, rating)})
+def rating_url(base_url: str, secret: str, bookmark_id: str, rating: int, now: float | None = None) -> str:
+    """A link that sets one rating on one bookmark, valid for LINK_LIFETIME_DAYS."""
+    expires = int((time.time() if now is None else now) + LINK_LIFETIME_DAYS * 86400)
+    query = urlencode({"b": bookmark_id, "r": int(rating), "e": expires, "s": sign(secret, bookmark_id, rating, expires)})
     return f"{base_url.rstrip('/')}{RATE_PATH}?{query}"
 
 
-def verified(secret: str, fields: dict[str, str]) -> tuple[str, int] | None:
+def verified(secret: str, fields: dict[str, str], now: float | None = None) -> tuple[str, int] | None:
     """The bookmark id and rating a request is signed for, or None."""
     try:
-        bookmark_id, rating = fields["b"], int(fields["r"])
+        bookmark_id, rating, expires = fields["b"], int(fields["r"]), int(fields["e"])
     except (KeyError, ValueError):
         return None
     if rating not in RATING_LABELS or not bookmark_id:
         return None
-    if not hmac.compare_digest(sign(secret, bookmark_id, rating), fields.get("s", "")):
+    expected = sign(secret, bookmark_id, rating, expires).encode("ascii")
+    if not hmac.compare_digest(expected, fields.get("s", "").encode("utf-8", "replace")):
+        return None
+    if expires < (time.time() if now is None else now):
         return None
     return bookmark_id, rating
 
@@ -71,7 +81,7 @@ PAGE = """<!doctype html>
 
 def _hidden(fields: dict[str, str]) -> str:
     return "".join(
-        f'<input type="hidden" name="{name}" value="{html.escape(fields.get(name, ""), quote=True)}">' for name in ("b", "r", "s")
+        f'<input type="hidden" name="{name}" value="{html.escape(fields.get(name, ""), quote=True)}">' for name in SIGNED_FIELDS
     )
 
 
@@ -84,7 +94,8 @@ def _quote(bookmark: dict) -> str:
 
 def confirm_page(fields: dict[str, str], bookmark: dict, rating: int) -> str:
     """Shown for the emailed link. It saves by posting itself, so a mail
-    scanner that only fetches the link changes nothing."""
+    scanner that only fetches the link changes nothing. A scanner that also
+    runs scripts would save it; a personal inbox does not have one."""
     label = html.escape(RATING_LABELS[rating])
     body = (
         f"<h1>Saving: {label}</h1>{_quote(bookmark)}"
@@ -115,6 +126,8 @@ def message_page(title: str, detail: str) -> str:
 
 class RatingRequestHandler(BaseHTTPRequestHandler):
     """Serves `/rate` only. Everything else is 404."""
+
+    timeout = 15  # seconds a client may stall before its connection is dropped
 
     def __init__(self, *args, state_path: Path, secret: str, base_url: str, **kwargs):
         self.state_path = state_path

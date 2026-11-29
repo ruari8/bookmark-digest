@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import html
 import re
+import shutil
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
@@ -37,6 +38,7 @@ SAFE_URL_SCHEMES = {"http", "https", "mailto"}
 URL_SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*):")
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 # How the writer names a file from its `media/` folder in the issue Markdown.
+POSTER_SUFFIX = "-poster"
 WRITER_MEDIA_RE = re.compile(r"(?:\./)?media/([A-Za-z0-9._-]+)")
 
 
@@ -103,8 +105,6 @@ class StaticSiteBuilder:
         title = metadata.get("title") or _extract_title(body)
         body = _strip_leading_h1(body)
         standfirst, body = split_standfirst(body)
-        bookmarks = self.state.bookmarks_for_post(slug) if self.state else []
-        posters = self._video_posters(bookmarks)
         return {
             "slug": slug,
             "issue": issue,
@@ -120,9 +120,9 @@ class StaticSiteBuilder:
                 if line.startswith("## ") and line[3:].strip().lower() not in {"source trail", "sources"}
             ],
             "minutes": max(1, round(len(body.split()) / 230)),
-            "html": markdown_to_html(body, media=lambda src: self._inline_media(src, posters)),
+            "html": markdown_to_html(body, media=self._inline_media),
             "url": f"{self.base_url}/posts/{slug}/",
-            "bookmarks": bookmarks,
+            "bookmarks": self.state.bookmarks_for_post(slug) if self.state else [],
         }
 
     # ---------------------------------------------------------------- layout
@@ -380,32 +380,35 @@ class StaticSiteBuilder:
                     if cached.startswith("/media/"):
                         names[url] = cached[1:]
                         files.append(self.site_dir / cached[1:])
+                if media.url in names and media.video_url in names:
+                    self._save_poster(self.site_dir / names[media.video_url], self.site_dir / names[media.url])
         return names, files
 
-    def _video_posters(self, tweets: list[TweetContext]) -> dict[str, str]:
-        """Cached video file name -> cached still-frame URL, for inline videos."""
-        posters = {}
-        for tweet in tweets:
-            for item in [tweet, tweet.quote_tweet] if tweet.quote_tweet else [tweet]:
-                for media in item.media:
-                    if media.video_url and media.url:
-                        poster = self._media_target(media.url)
-                        if poster.is_file():
-                            posters[self._media_target(media.video_url).name] = f"/media/{poster.name}"
-        return posters
+    @staticmethod
+    def _poster_path(video: Path, extension: str) -> Path:
+        return video.with_name(f"{video.stem}{POSTER_SUFFIX}{extension}")
 
-    def _inline_media(self, src: str, posters: dict[str, str]) -> tuple[str, str]:
+    def _save_poster(self, video: Path, still: Path) -> None:
+        """Keep a video's still frame under the video's own name, so an
+        embedded video finds its poster without knowing which tweet it came from."""
+        poster = self._poster_path(video, still.suffix)
+        if not poster.exists():
+            shutil.copy2(still, poster)
+
+    def _inline_media(self, src: str) -> tuple[str, str]:
         """Where an image or video in the issue body should load from, and its poster.
 
         An empty URL drops the element: the writer named a file that is not there.
         """
         match = WRITER_MEDIA_RE.fullmatch(src)
         if match:
-            name = match.group(1)
-            if (self.site_dir / "media" / name).is_file():
-                return f"/media/{name}", posters.get(name, "")
-            console.print(f"[yellow]Issue embeds media that does not exist: {src}[/yellow]")
-            return "", ""
+            target = self.site_dir / "media" / match.group(1)
+            if not target.is_file():
+                console.print(f"[yellow]Issue embeds media that does not exist: {src}[/yellow]")
+                return "", ""
+            posters = [self._poster_path(target, extension) for extension in sorted(IMAGE_EXTENSIONS)]
+            poster = next((f"/media/{path.name}" for path in posters if path.is_file()), "")
+            return f"/media/{target.name}", poster
         # Any other image is one the writer found while researching. It stays a
         # remote link: fetching a URL chosen by the model from this machine
         # could be pointed at a local service and publish what it returns.
@@ -512,6 +515,7 @@ def markdown_to_html(markdown_text: str, media: Optional[Callable[[str], tuple[s
 
     class InlineMedia(Treeprocessor):
         def run(self, root):
+            emptied = []
             for parent in list(root.iter()):
                 for child in list(parent):
                     if child.tag != "img":
@@ -519,6 +523,8 @@ def markdown_to_html(markdown_text: str, media: Optional[Callable[[str], tuple[s
                     src, poster = media(child.get("src") or "") if media else (child.get("src") or "", "")
                     if not src:
                         remove(parent, child)
+                        if parent.tag == "p" and not len(parent) and not (parent.text or "").strip():
+                            emptied.append(parent)
                         continue
                     child.set("src", src)
                     caption = (child.get("alt") or "").strip()
@@ -538,6 +544,9 @@ def markdown_to_html(markdown_text: str, media: Optional[Callable[[str], tuple[s
                         parent.tag = "figure"
                         if caption:
                             SubElement(parent, "figcaption").text = caption
+            for grandparent in list(root.iter()):
+                for paragraph in [child for child in grandparent if child in emptied]:
+                    remove(grandparent, paragraph)
 
     class DropUnsafeUrls(Treeprocessor):
         def run(self, root):

@@ -128,10 +128,44 @@ written into the static HTML.
 
 **From the email.** Each bookmark in the notification email has four links: Low,
 Useful, Strong, Top. Opening one saves that rating and offers a note field. The
-links are signed with `FEEDBACK_SECRET`, and each can only set the one rating on
-the one bookmark it was made for. `run.py --mode ratings` serves them on
-`127.0.0.1:<feedback.port>`; nginx proxies `/rate` on the site to it. Without
-the secret, the email has no rating links.
+links are signed with `FEEDBACK_SECRET`; each can only set the one rating on the
+one bookmark it was made for, and stops working after 60 days. Without the
+secret, the email has no rating links.
+
+The page saves by submitting itself, so a mail scanner that only fetches links
+changes nothing. One that also runs scripts (some corporate mail filters) would
+save a rating; a personal inbox does not have one.
+
+Anyone holding a link can also write that bookmark's note, and notes go into the
+writer's prompt. So the brief presents notes as quoted taste signals, and the
+prompt tells the writer never to treat them as instructions.
+
+`run.py --mode ratings` serves the links on `127.0.0.1:<feedback.port>`. Set the
+server up before putting `FEEDBACK_SECRET` in `.env`, or the emailed links 404:
+
+```ini
+# /etc/systemd/system/bookmark-digest-ratings.service
+[Unit]
+Description=Bookmark Notes rating links
+After=network.target
+
+[Service]
+User=deploy
+WorkingDirectory=/home/deploy/apps/bookmark-digest
+ExecStart=/home/deploy/apps/bookmark-digest/.venv/bin/python run.py --mode ratings
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```nginx
+# inside the bookmark.ruari.dev server block
+location = /rate {
+    proxy_pass http://127.0.0.1:8023;
+    proxy_set_header Host $host;
+}
+```
 
 **Locally.** `--mode serve` shows rating buttons and note fields on each
 bookmark, plus a notes box for the whole issue. The page loads them from

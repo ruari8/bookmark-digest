@@ -1,5 +1,7 @@
+import re
 import tempfile
 import threading
+import time
 import unittest
 from functools import partial
 from http.server import ThreadingHTTPServer
@@ -9,22 +11,41 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from src.blog import BlogState, BookmarkContext, TweetContext
-from src.feedback import RatingRequestHandler, rating_url, sign, verified
+from src.feedback import LINK_LIFETIME_DAYS, RatingRequestHandler, rating_url, sign, verified
 
 SECRET = "test-secret"
 
 
+FUTURE = int(time.time()) + 3600
+
+
+def signed(bookmark_id: str, rating: int, expires: int = FUTURE) -> dict:
+    return {"b": bookmark_id, "r": str(rating), "e": str(expires), "s": sign(SECRET, bookmark_id, rating, expires)}
+
+
 class RatingLinkTests(unittest.TestCase):
-    def test_link_is_signed_for_one_bookmark_and_rating(self):
+    def test_link_is_signed_for_one_bookmark_rating_and_expiry(self):
         url = rating_url("https://b.dev/", SECRET, "123", 2)
         fields = {key: values[0] for key, values in parse_qs(urlparse(url).query).items()}
         self.assertTrue(url.startswith("https://b.dev/rate?"))
         self.assertEqual(verified(SECRET, fields), ("123", 2))
         self.assertIsNone(verified(SECRET, {**fields, "r": "3"}))       # a link cannot set another rating
         self.assertIsNone(verified(SECRET, {**fields, "b": "124"}))     # or rate another bookmark
+        self.assertIsNone(verified(SECRET, {**fields, "e": str(int(fields["e"]) + 1)}))  # or live longer
         self.assertIsNone(verified("other-secret", fields))
-        self.assertIsNone(verified(SECRET, {"b": "123", "r": "9", "s": sign(SECRET, "123", 9)}))  # not a rating
+        self.assertIsNone(verified(SECRET, signed("123", 9)))            # not a rating
         self.assertIsNone(verified(SECRET, {"b": "123"}))
+
+    def test_link_expires(self):
+        url = rating_url("https://b.dev", SECRET, "123", 2, now=1_000_000)
+        fields = {key: values[0] for key, values in parse_qs(urlparse(url).query).items()}
+        last_valid = 1_000_000 + LINK_LIFETIME_DAYS * 86400
+        self.assertEqual(verified(SECRET, fields, now=last_valid), ("123", 2))
+        self.assertIsNone(verified(SECRET, fields, now=last_valid + 1))
+
+    def test_garbage_signatures_are_refused_without_raising(self):
+        for bad in ("é", "\x00", "", "a" * 500):
+            self.assertIsNone(verified(SECRET, {**signed("123", 2), "s": bad}))
 
 
 class RatingServerTests(unittest.TestCase):
@@ -60,14 +81,20 @@ class RatingServerTests(unittest.TestCase):
             return error.code, error.read().decode()
 
     def fields(self, rating: int) -> dict:
-        return {"b": "123", "r": str(rating), "s": sign(SECRET, "123", rating)}
+        return signed("123", rating)
 
-    def test_opening_a_link_shows_the_bookmark_but_saves_nothing(self):
+    def test_opening_a_link_saves_nothing_and_its_form_saves_the_rating(self):
         status, page = self.get(rating_url(self.base, SECRET, "123", 2))
         self.assertEqual(status, 200)
         self.assertIn("Saving: Strong", page)
         self.assertIn("A &lt;b&gt;demo&lt;/b&gt;", page)  # tweet text is escaped
         self.assertEqual(self.state.bookmark("123")["rating"], 0)
+
+        self.assertIn('<form method="post" action="/rate"', page)
+        form = dict(re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', page))
+        self.assertEqual(set(form), {"b", "r", "e", "s"})
+        self.assertEqual(self.post(form)[0], 200)  # what the page submits is accepted as is
+        self.assertEqual(self.state.bookmark("123")["rating"], 2)
 
     def test_posting_saves_the_rating_and_a_later_note_without_losing_either(self):
         status, page = self.post(self.fields(2))
@@ -86,8 +113,10 @@ class RatingServerTests(unittest.TestCase):
 
     def test_bad_signature_unknown_bookmark_and_other_paths_are_refused(self):
         self.assertEqual(self.post({**self.fields(2), "s": "0" * 32})[0], 403)
-        self.assertEqual(self.get(f"{self.base}/rate?b=123&r=2&s=nope")[0], 403)
-        unknown = {"b": "999", "r": "2", "s": sign(SECRET, "999", 2)}
+        self.assertEqual(self.get(f"{self.base}/rate?b=123&r=2&e={FUTURE}&s=nope")[0], 403)
+        self.assertEqual(self.get(f"{self.base}/rate?b=123&r=2&e={FUTURE}&s=%C3%A9")[0], 403)
+        self.assertEqual(self.post(signed("123", 2, expires=int(time.time()) - 1))[0], 403)  # expired
+        unknown = signed("999", 2)
         self.assertEqual(self.post(unknown)[0], 404)
         self.assertEqual(self.get(f"{self.base}/api/feedback?slug=x")[0], 404)
         self.assertEqual(self.get(f"{self.base}/")[0], 404)

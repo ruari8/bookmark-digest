@@ -144,7 +144,7 @@ class RunCliTests(unittest.TestCase):
         self.assertEqual(notes, "notes on the chart\n")
         alert.assert_not_called()
         body = send.call_args.args[3]
-        self.assertIn("https://b.dev/rate?b=1&amp;r=3&amp;s=", body)
+        self.assertRegex(body, r"https://b\.dev/rate\?b=1&amp;r=3&amp;e=\d+&amp;s=[0-9a-f]{32}")
         self.assertIn("Written by neon via T3", body)
 
     def test_without_a_feedback_secret_the_email_has_no_rating_links(self):
