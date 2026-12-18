@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.t3 import T3Thread, resolve_binary
+from src.t3 import SETTLE_NOTE, T3Thread, resolve_binary
 
 
 def done(payload: dict, code: int = 0, stderr: str = "", prefix: str = "") -> subprocess.CompletedProcess:
@@ -64,7 +64,7 @@ class T3ThreadTests(unittest.TestCase):
     def test_run_registers_the_workspace_then_sends_the_prompt_on_stdin(self):
         reply, calls = self.run_one(completed("# Title\n\nBody\n"), ADDED)
         self.assertEqual(reply, "# Title\n\nBody")
-        self.assertEqual([(call[0], call[2]) for call in calls], [(["project", "add"], None), (["thread", "start"], "PROMPT")])
+        self.assertEqual([(call[0], call[2]) for call in calls], [(["project", "add"], None), (["thread", "start"], "PROMPT" + SETTLE_NOTE)])
         self.assertTrue(self.workspace.is_dir())
 
     def test_each_further_prompt_is_a_turn_in_the_same_thread(self):
@@ -73,7 +73,7 @@ class T3ThreadTests(unittest.TestCase):
             replies = self.engine.run(["RESEARCH", "WRITE"])
         self.assertEqual(replies, ["notes", "# Issue"])
         self.assertEqual(calls[1], (["thread", "start"], str(self.workspace), "RESEARCH"))
-        self.assertEqual(calls[2], (["thread", "send"], "t1", "WRITE"))
+        self.assertEqual(calls[2], (["thread", "send"], "t1", "WRITE" + SETTLE_NOTE))
 
     def test_a_failed_first_turn_stops_before_the_second(self):
         failed = done({"threadId": "t1", "status": "failed", "reply": "", "error": "out of usage"}, code=1)
