@@ -74,6 +74,7 @@ class T3ThreadTests(unittest.TestCase):
         self.assertEqual(replies, ["notes", "# Issue"])
         self.assertEqual(calls[1], (["thread", "start"], str(self.workspace), "RESEARCH"))
         self.assertEqual(calls[2], (["thread", "send"], "t1", "WRITE" + SETTLE_NOTE))
+        self.assertIn('t3_thread_organize once with action "settle"', SETTLE_NOTE)
 
     def test_a_failed_first_turn_stops_before_the_second(self):
         failed = done({"threadId": "t1", "status": "failed", "reply": "", "error": "out of usage"}, code=1)
