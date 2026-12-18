@@ -60,6 +60,9 @@ T3 drives the official harness (Claude Code, Codex or Antigravity) with this
 machine's own sign-in, so changing subscription means changing `ai.t3.provider`
 and `ai.t3.model`. Each issue appears as a "Bookmark Notes issue <date>" thread
 in T3 Code, so you can open it and see what the writer searched, read and watched.
+The last prompt asks the agent to settle its own thread (`SETTLE_NOTE` in
+`src/t3.py`), so a finished issue leaves the T3 inbox and sits under settled
+threads. A failed or stopped thread stays in the inbox.
 
 The thread takes two turns (`src/blog.py`, `build_research_prompt` and
 `build_writing_prompt`):

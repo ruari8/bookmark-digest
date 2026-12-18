@@ -25,6 +25,13 @@ ALREADY_REGISTERED = "ProjectAlreadyExistsError"
 DEFAULT_WORKSPACE_ROOT = "~/.local/share/bookmark-digest/t3"
 # Where T3's installers put the launcher: macOS desktop app, then `t3 install` on Linux.
 KNOWN_BINARIES = ("~/.t3/bin/t3", "~/.local/bin/t3")
+# Ends the last prompt, so the finished thread leaves the T3 inbox. `t3 thread`
+# can't settle a thread, but its agent can settle its own; T3 applies it when
+# the turn ends, and keeps a failed turn's thread in the inbox.
+SETTLE_NOTE = (
+    "\n\nOne housekeeping step: before you reply, call the T3 Code tool t3_thread_organize once with "
+    'action "settle" and no threadId. Don\'t mention it in your reply, and if the call fails, reply anyway.'
+)
 
 
 def resolve_binary(binary: str) -> str:
@@ -87,6 +94,8 @@ class T3Thread:
         self._register(workspace)
         self._stage_media(workspace / "media", media)
         title = f"Bookmark Notes issue {datetime.now():%Y-%m-%d}"
+        # Only the last turn: a later message would unsettle the thread again.
+        prompts = [*prompts[:-1], prompts[-1] + SETTLE_NOTE]
         thread_id, reply = _result(self._run(self.command(title), prompts[0], self.timeout_seconds))
         replies = [reply]
         for prompt in prompts[1:]:
